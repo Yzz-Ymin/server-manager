@@ -115,13 +115,22 @@ public sealed class Editor:Window {
         if(!password&&same.IsChecked==true){guard=true;same.IsChecked=false;guard=false;}sudo.IsEnabled=same.IsChecked!=true&&removeSudo.IsChecked!=true;removeSudo.IsEnabled=same.IsChecked!=true;
         if(keyBlock!=null)keyBlock.Visibility=password?Visibility.Collapsed:Visibility.Visible;fieldBlocks[login].Visibility=password?Visibility.Visible:Visibility.Collapsed;fieldBlocks[phrase].Visibility=password?Visibility.Collapsed:Visibility.Visible;}
     void Browse(){if(busy)return;var dlg=new OpenFileDialog{Title="选择 SSH 私钥文件",CheckFileExists=true,Multiselect=false,Filter="所有文件|*.*"};if(dlg.ShowDialog(this)==true)keyPath.Text=dlg.FileName;}
-    Profile Candidate(){int n;if(!Int32.TryParse(port.Text.Trim(),out n))throw new AccessException("INVALID_PORT","端口须为整数。");var p=new Profile{Alias=alias.Text.Trim(),Group=group.Text.Trim(),Host=host.Text.Trim(),User=user.Text.Trim(),Port=n,Auth=auth.SelectedIndex==0?"key":"password",KeyPath=auth.SelectedIndex==0?keyPath.Text:"",SudoSame=same.IsChecked==true,Operations=original==null?new Dictionary<string,Operation>():original.Operations};Store.Validate(p);return p;}
+    Profile Candidate(){int n;if(!Int32.TryParse(port.Text.Trim(),out n))throw new AccessException("INVALID_PORT","端口须为整数。");var p=new Profile{Alias=alias.Text.Trim(),Group=group.Text.Trim(),Host=host.Text.Trim(),User=user.Text.Trim(),Port=n,Auth=auth.SelectedIndex==0?"key":"password",KeyPath=auth.SelectedIndex==0?keyPath.Text:"",SudoSame=same.IsChecked==true,Operations=original==null?new Dictionary<string,Operation>():original.Operations};Store.Validate(p,false);return p;}
+    void EnsureKeyAcl(Profile p){
+        if(p.Auth!="key")return;
+        try{Store.CheckKeyAcl(p.KeyPath);}catch(AccessException ex){
+            if(ex.Code!="KEY_ACL_BROAD")throw;
+            var answer=Ui.Confirm(this,"收紧私钥文件权限","该私钥允许其他 Windows 用户或组读取：\n\n"+p.KeyPath+"\n\n继续后，工具会关闭此文件的权限继承，并移除现有访问项，只保留当前用户、SYSTEM 和本机管理员的完全控制。文件内容不会更改。","收紧权限并继续");
+            if(!answer)throw;
+            Store.RestrictKeyAcl(p.KeyPath);
+        }
+    }
     async Task<string> Confirm(Profile p){error.Text="正在扫描公开的主机密钥…";var keys=await Task.Run(()=>Engine.Scan(p));
         var answer=Ui.Confirm(this,"独立核对主机指纹","请通过服务器控制台或管理员提供的可信渠道，独立核对以下指纹：\n\n"+p.Endpoint+"\n\n"+Engine.Fingerprints(keys)+"\n\n只有所有指纹均可信时才继续。扫描结果本身不证明服务器身份。","我已独立核对，继续");
         if(!answer)throw new AccessException("HOST_UNCONFIRMED","尚未确认主机指纹，配置未保存。","host-key");confirmedHost=p.Host;confirmedPort=p.Port;return keys;}
     async Task Recheck(){if(busy)return;busy=true;save.IsEnabled=false;fields.IsEnabled=false;try{var p=Candidate();confirmed=await Confirm(p);error.Text="主机指纹已确认；点击“验证并保存”完成连接验证。";}catch(AccessException ex){error.Text=ex.Message;}catch{error.Text="未能取得主机密钥，请检查网络。";}finally{busy=false;save.IsEnabled=true;fields.IsEnabled=true;}}
     async Task Save(){if(busy)return;busy=true;save.IsEnabled=false;fields.IsEnabled=false;try{
-        var p=Candidate();if(confirmed==null||p.Host!=confirmedHost||p.Port!=confirmedPort)confirmed=await Confirm(p);p.HostKeys=confirmed;
+        var p=Candidate();if(confirmed==null||p.Host!=confirmedHost||p.Port!=confirmedPort)confirmed=await Confirm(p);p.HostKeys=confirmed;EnsureKeyAcl(p);
         string loginValue=login.Password,phraseValue=phrase.Password,sudoValue=sudo.Password;bool remove=removeSudo.IsChecked==true;
         await Task.Run(()=>store.Save(p,original,loginValue,phraseValue,sudoValue,remove,text=>Dispatcher.Invoke((Action)(()=>error.Text=text))));loginValue=phraseValue=sudoValue=null;
         SavedAlias=p.Alias;busy=false;Close();

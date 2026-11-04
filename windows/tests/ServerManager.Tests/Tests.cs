@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 namespace ServerManager {
 internal sealed class TestConfig {public int Port {get;set;}public string Password {get;set;}public string Passphrase {get;set;}public string Key {get;set;}public string EncryptedKey {get;set;}public string WrongHostKeys {get;set;}public string Root {get;set;}}
@@ -11,6 +13,7 @@ internal static class Tests {
     public static int Main(){Console.OutputEncoding=new UTF8Encoding(false);Console.InputEncoding=new UTF8Encoding(true);var cfg=Store.Parse<TestConfig>(Console.In.ReadToEnd());var store=new Store(cfg.Root,"ServerManagerTest/"+Guid.NewGuid().ToString("N")+"/");
         try{
             StdinTest();
+            KeyAclTest();
             Fails(()=>Store.ValidateAlias("a\n"),"INVALID_ALIAS","reject newline alias");Fails(()=>Store.ValidateAlias("-bad"),"INVALID_ALIAS","reject SSH option alias");
             var p=new Profile{Alias="test-password",Group="中文分组",Host="127.0.0.1",Port=cfg.Port,User="tester",Auth="password",SudoSame=true};
             var bad=Store.Parse<Profile>(Store.Json(p));bad.Host="localhost\nProxyCommand anything";Fails(()=>Store.Validate(bad,false),"INVALID_HOST","reject SSH config injection");
@@ -42,6 +45,19 @@ internal static class Tests {
             Console.WriteLine("PASSED "+checks+" checks");return 0;
         }catch(AccessException ex){Console.WriteLine("FAIL "+ex.Code+" "+ex.Message+"\n"+ex.StackTrace);return 1;}catch(Exception ex){Console.WriteLine("FAIL "+ex.Message+"\n"+ex.StackTrace);return 1;}
         finally{try{foreach(var item in store.List())store.Delete(item);store.Recover();}catch{}}
+    }
+    static void KeyAclTest(){
+        var root=Path.Combine(Path.GetTempPath(),"ServerManagerAclTest-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(root);var path=Path.Combine(root,"synthetic.key");const string contents="synthetic key data";
+        try{
+            File.WriteAllText(path,contents);var acl=File.GetAccessControl(path);acl.SetAccessRuleProtection(true,false);
+            foreach(FileSystemAccessRule rule in acl.GetAccessRules(true,true,typeof(SecurityIdentifier)))acl.RemoveAccessRuleSpecific(rule);
+            acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid,null),FileSystemRights.ReadAndExecute,AccessControlType.Allow));File.SetAccessControl(path,acl);
+            Fails(()=>Store.CheckKeyAcl(path),"KEY_ACL_BROAD","broad private-key ACL requires authorization");
+            Store.RestrictKeyAcl(path);Store.CheckKeyAcl(path);Check(true,"private-key ACL can be restricted");
+            var repaired=File.GetAccessControl(path);var allowed=repaired.GetAccessRules(true,false,typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().Select(r=>((SecurityIdentifier)r.IdentityReference).Value).Distinct().ToArray();
+            Check(repaired.AreAccessRulesProtected&&allowed.Length==3&&allowed.Contains(WindowsIdentity.GetCurrent().User.Value)&&allowed.Contains(new SecurityIdentifier(WellKnownSidType.LocalSystemSid,null).Value)&&allowed.Contains(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid,null).Value),"restricted ACL keeps only the current user, SYSTEM, and administrators");
+            Check(File.ReadAllText(path)==contents,"restricting key ACL leaves file contents unchanged");
+        }finally{try{Directory.Delete(root,true);}catch{}}
     }
     static void ScanFallbackTests(Profile p){
         const string unsupported="choose_kex: unsupported KEX method sntrup761x25519-sha512@openssh.com";bool retried=false;

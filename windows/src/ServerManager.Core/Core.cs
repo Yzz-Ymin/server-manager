@@ -146,7 +146,10 @@ public sealed class Store {
         if(p.User==null||!Regex.IsMatch(p.User,@"\A[A-Za-z0-9_][A-Za-z0-9_.@-]{0,63}\z"))throw new AccessException("INVALID_USER","账号格式无效，不能含空格、换行或选项。");
         if(p.Port<1||p.Port>65535)throw new AccessException("INVALID_PORT","端口须在 1–65535 之间。");
         if(p.Auth!="key"&&p.Auth!="password")throw new AccessException("INVALID_AUTH","请选择密码或私钥认证。");
-        if(p.Auth=="key"&&checkKey){if(String.IsNullOrEmpty(p.KeyPath)||!File.Exists(p.KeyPath))throw new AccessException("KEY_MISSING","私钥文件不存在。","key"); CheckKeyAcl(p.KeyPath);}
+        if(p.Auth=="key"){
+            if(String.IsNullOrEmpty(p.KeyPath)||!File.Exists(p.KeyPath))throw new AccessException("KEY_MISSING","私钥文件不存在。","key");
+            if(checkKey)CheckKeyAcl(p.KeyPath);
+        }
         if(p.Auth=="key"&&p.SudoSame)throw new AccessException("INVALID_SUDO","私钥解锁口令不能用作 sudo 密码。");
         foreach(var r in new[]{p.LoginRef,p.PassphraseRef,p.SudoRef})if(r!=null&&!(r.StartsWith("ServerManager/",StringComparison.Ordinal)||r.StartsWith("ServerManagerTest/",StringComparison.Ordinal)||r=="CodexSudo:"+p.Host))throw new AccessException("INVALID_CREDENTIAL_REF","凭据引用不属于当前连接。");
         if(p.Operations==null)p.Operations=new Dictionary<string,Operation>();
@@ -155,8 +158,19 @@ public sealed class Store {
         try{using(var f=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite)){} // Do not inspect private key bytes.
             var acl=File.GetAccessControl(path);var user=WindowsIdentity.GetCurrent().User;
             foreach(FileSystemAccessRule r in acl.GetAccessRules(true,true,typeof(SecurityIdentifier))){var sid=(SecurityIdentifier)r.IdentityReference;
-                if(r.AccessControlType==AccessControlType.Allow&&(r.FileSystemRights&FileSystemRights.ReadData)!=0&&sid!=user&&!sid.IsWellKnown(WellKnownSidType.LocalSystemSid)&&!sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid))throw new AccessException("KEY_ACL_BROAD","私钥允许其他用户或组读取。请核对该文件 ACL；工具不会自动修改权限。","key");}
+                if(r.AccessControlType==AccessControlType.Allow&&(r.FileSystemRights&FileSystemRights.ReadData)!=0&&sid!=user&&!sid.IsWellKnown(WellKnownSidType.LocalSystemSid)&&!sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid))throw new AccessException("KEY_ACL_BROAD","私钥允许其他用户或组读取；可在桌面配置窗口授权收紧权限，或手动调整该文件 ACL。","key");}
         }catch(AccessException){throw;}catch(Exception){throw new AccessException("KEY_INACCESSIBLE","无法访问私钥或读取其 ACL。","key");}
+    }
+    public static void RestrictKeyAcl(string path){
+        try{
+            if(String.IsNullOrWhiteSpace(path)||!File.Exists(path))throw new AccessException("KEY_MISSING","私钥文件不存在。","key");
+            var acl=File.GetAccessControl(path);acl.SetAccessRuleProtection(true,false);
+            foreach(FileSystemAccessRule rule in acl.GetAccessRules(true,true,typeof(SecurityIdentifier)))acl.RemoveAccessRuleSpecific(rule);
+            acl.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User,FileSystemRights.FullControl,AccessControlType.Allow));
+            acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid,null),FileSystemRights.FullControl,AccessControlType.Allow));
+            acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid,null),FileSystemRights.FullControl,AccessControlType.Allow));
+            File.SetAccessControl(path,acl);CheckKeyAcl(path);
+        }catch(AccessException){throw;}catch(Exception){throw new AccessException("KEY_ACL_REPAIR_FAILED","无法收紧私钥文件权限；文件内容未修改。请检查当前用户对该文件 ACL 的修改权限。","key");}
     }
     internal static void AtomicWrite(string path,string contents){
         var tmp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
