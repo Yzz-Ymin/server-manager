@@ -136,6 +136,16 @@ public sealed class Store {
         return files.Select(f=>Read(Path.GetFileNameWithoutExtension(f))).OrderBy(p=>p.GroupLabel).ThenBy(p=>p.Alias).ToList();
     }
     public Profile Read(string alias){var path=ProfilePath(alias);if(!File.Exists(path))throw new AccessException("PROFILE_MISSING","未配置该别名，请打开配置窗口。");var p=Parse<Profile>(File.ReadAllText(path,Encoding.UTF8));Validate(p,false);if(p.Alias!=alias)throw new AccessException("INVALID_PROFILE","别名与配置文件不一致。");return p;}
+    public string ReadSavedCredential(Profile expected,bool sudo){
+        if(expected==null)throw new ArgumentNullException("expected");
+        using(Lock()){
+            var current=Read(expected.Alias);
+            if(current.Revision!=expected.Revision)throw new AccessException("PROFILE_CHANGED","该连接已被其他窗口修改，请重新打开编辑器。");
+            var reference=sudo?(current.SudoRef??(current.SudoSame?current.LoginRef:null)):current.LoginRef;
+            if(String.IsNullOrEmpty(reference))throw new AccessException("CREDENTIAL_MISSING","没有保存可显示的凭据，请重新填写。");
+            return Vault.Read(reference);
+        }
+    }
     public static void ValidateAlias(string alias){if(alias==null||!Regex.IsMatch(alias,@"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z"))throw new AccessException("INVALID_ALIAS","别名须为 1–64 位英文字母、数字、下划线或短横线，首位须为字母或数字。");}
     public static void Validate(Profile p,bool checkKey=true){
         ValidateAlias(p.Alias);
