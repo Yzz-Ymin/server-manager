@@ -10,7 +10,14 @@ internal sealed class TestConfig {public int Port {get;set;}public string Passwo
 internal static class Tests {
     static int checks;static void Check(bool yes,string label){if(!yes)throw new Exception(label);checks++;Console.WriteLine("PASS "+label);}
     static void Fails(Action action,string code,string label){try{action();throw new Exception("Expected "+code);}catch(AccessException ex){Check(ex.Code==code,label+" ["+ex.Code+"]");}}
-    public static int Main(){Console.OutputEncoding=new UTF8Encoding(false);Console.InputEncoding=new UTF8Encoding(true);var cfg=Store.Parse<TestConfig>(Console.In.ReadToEnd());var store=new Store(cfg.Root,"ServerManagerTest/"+Guid.NewGuid().ToString("N")+"/");
+    public static int Main(string[] args){
+        if(args.Length==3&&args[0]=="--parallel-worker"){
+            var worker=new Store(args[1],args[2]);
+            var result=worker.Run("test-password","wait-for-peer",false,100);
+            Console.WriteLine(result.code);
+            return result.success&&result.stdout=="peer-finished"?0:1;
+        }
+        Console.OutputEncoding=new UTF8Encoding(false);Console.InputEncoding=new UTF8Encoding(true);var cfg=Store.Parse<TestConfig>(Console.In.ReadToEnd());var store=new Store(cfg.Root,"ServerManagerTest/"+Guid.NewGuid().ToString("N")+"/");
         try{
             StdinTest();
             KeyAclTest();
@@ -37,6 +44,17 @@ internal static class Tests {
             var classification=Engine.Classify("Load key: invalid format\nPermission denied (publickey).",k,new Secrets(),false,255);Check(classification.code=="KEY_FORMAT","specific key error wins over final generic denial");
             var missing=Store.Parse<Profile>(Store.Json(encrypted));missing.Alias="missing-phrase";missing.HostKeys=encrypted.HostKeys.Replace(encrypted.Alias,missing.Alias);Fails(()=>store.Save(missing,null,null,null,null,false,s=>{}),"PASSPHRASE_MISSING","missing private-key passphrase distinct");
             SftpTest(p,cfg);
+            ParallelCalls(store,p.Alias,k.Alias);
+            var originalKey=store.Read(k.Alias);
+            var staleKey=Store.Parse<Profile>(Store.Json(originalKey));
+            var newerKey=Store.Parse<Profile>(Store.Json(originalKey));newerKey.Group="并行修改";
+            bool updated=false;
+            Fails(()=>store.Save(staleKey,originalKey,null,null,null,false,message=>{
+                if(updated)return;
+                updated=true;
+                System.Threading.Tasks.Task.Run(()=>store.Save(newerKey,originalKey,null,null,null,false,s=>{})).GetAwaiter().GetResult();
+            }),"PROFILE_CHANGED","concurrent save can commit during validation and rejects stale writer");
+            Check(store.Read(k.Alias).Revision==newerKey.Revision,"concurrent winner is preserved");
             edit=Store.Parse<Profile>(Store.Json(old));edit.SudoSame=false;store.Save(edit,old,null,null,null,false,s=>{});Check(store.Read(p.Alias).SudoRef!=null,"turning off same-password preserves sudo");
             old=store.Read(p.Alias);edit=Store.Parse<Profile>(Store.Json(old));store.Save(edit,old,null,null,null,true,s=>{});Check(store.Read(p.Alias).SudoRef==null,"explicit sudo removal");
             var changed=Store.Parse<Profile>(Store.Json(old));Fails(()=>store.Save(changed,old,null,null,null,false,s=>{}),"PROFILE_CHANGED","stale editor cannot overwrite newer profile");
@@ -45,6 +63,27 @@ internal static class Tests {
             Console.WriteLine("PASSED "+checks+" checks");return 0;
         }catch(AccessException ex){Console.WriteLine("FAIL "+ex.Code+" "+ex.Message+"\n"+ex.StackTrace);return 1;}catch(Exception ex){Console.WriteLine("FAIL "+ex.Message+"\n"+ex.StackTrace);return 1;}
         finally{try{foreach(var item in store.List())store.Delete(item);store.Recover();}catch{}}
+    }
+    static void ParallelCalls(Store store,string alias,string other){
+        var marker=Path.Combine(store.Root,"peer-ready");
+        var start=Engine.StartInfo(typeof(Tests).Assembly.Location,new[]{"--parallel-worker",store.Root,store.Prefix});
+        using(var child=System.Diagnostics.Process.Start(start)){
+            try{
+                if(!System.Threading.SpinWait.SpinUntil(()=>File.Exists(marker)||child.HasExited,30000))
+                    throw new TimeoutException("SSH worker did not start within 30 seconds");
+                if(child.HasExited)throw new Exception("SSH worker exited early: "+child.StandardOutput.ReadToEnd());
+                Check(File.Exists(marker),"worker is waiting on the SSH server");
+                Check(store.List().Count>=2,"listing during a remote command");
+                var same=store.Named(alias,"status",30);
+                Check(same.success&&same.stdout.Contains("Linux"),"another process runs status on the same alias: "+same.code);
+                var different=store.Run(other,"release-peer",false,30);
+                Check(different.success,"independent one-off on a different alias releases the waiting command: "+different.code);
+                Check(child.WaitForExit(20000)&&child.ExitCode==0,"parallel commands return separate output");
+            }finally{
+                File.Delete(marker);
+                if(!child.HasExited)child.WaitForExit(20000);
+            }
+        }
     }
     static void KeyAclTest(){
         var root=Path.Combine(Path.GetTempPath(),"ServerManagerAclTest-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(root);var path=Path.Combine(root,"synthetic.key");const string contents="synthetic key data";

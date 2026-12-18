@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Private JSON pipe for the native menu app. Never put secrets in argv or logs."""
 import json
-import fcntl
-import os
 from pathlib import Path
 import shlex
 import shutil
@@ -230,14 +228,14 @@ def dispatch(request):
     action=request.get('action')
     if action=='list':return {'servers':listing()}
     if action=='scan':return scan(request)
-    if action=='test':return verify(access.name(request['alias']))
+    if action=='test':
+        with access.profile_lock(request['alias']):
+            return verify(request['alias'])
     if action in ('terminal','sftp'):return terminal(access.name(request['alias']),sftp=action=='sftp')
     if action in ('save','delete'):
-        access.ROOT.mkdir(parents=True,exist_ok=True,mode=0o700)
-        fd=os.open(access.ROOT/'.manager.lock',os.O_CREAT|os.O_RDWR,0o600)
-        with os.fdopen(fd,'w') as lock:
-            fcntl.flock(lock,fcntl.LOCK_EX)
-            return save(request) if action=='save' else delete(access.name(request['alias']))
+        alias=access.name(request.get('alias',''))
+        with access.profile_lock(alias,writing=True):
+            return save(request) if action=='save' else delete(alias)
     raise ValueError('不支持的操作。')
 
 

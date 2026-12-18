@@ -126,16 +126,30 @@ public sealed class Store {
         Directory.SetAccessControl(path,acl);
     }
     internal string ProfilePath(string alias){ValidateAlias(alias);return Path.Combine(Root,"profiles",alias+".json");}
-    public List<Profile> List(){using(Lock())return ListUnlocked();}
-    internal List<Profile> ListUnlocked(){
+    public List<Profile> List(){return ListUnlocked(true);}
+    internal List<Profile> ListUnlocked(bool allowConcurrentDelete=false){
         var dir=Path.Combine(Root,"profiles");string[] files;
         try{files=Directory.GetFiles(dir,"*.json");}
         catch(DirectoryNotFoundException){if(File.Exists(dir))throw new AccessException("CONFIG_READ_FAILED","连接配置路径不是目录，请检查配置目录。","storage");return new List<Profile>();}
         catch(UnauthorizedAccessException){throw new AccessException("CONFIG_READ_DENIED","无法读取已保存连接，请检查配置目录权限；现有配置未修改。","storage");}
         catch(IOException){throw new AccessException("CONFIG_READ_FAILED","无法读取连接配置目录，请检查文件状态后重试；现有配置未修改。","storage");}
-        return files.Select(f=>Read(Path.GetFileNameWithoutExtension(f))).OrderBy(p=>p.GroupLabel).ThenBy(p=>p.Alias).ToList();
+        var profiles=new List<Profile>();
+        foreach(var file in files){
+            try{profiles.Add(Read(Path.GetFileNameWithoutExtension(file)));}
+            catch(AccessException ex){if(!allowConcurrentDelete||ex.Code!="PROFILE_MISSING")throw;}
+        }
+        return profiles.OrderBy(p=>p.GroupLabel).ThenBy(p=>p.Alias).ToList();
     }
-    public Profile Read(string alias){var path=ProfilePath(alias);if(!File.Exists(path))throw new AccessException("PROFILE_MISSING","未配置该别名，请打开配置窗口。");var p=Parse<Profile>(File.ReadAllText(path,Encoding.UTF8));Validate(p,false);if(p.Alias!=alias)throw new AccessException("INVALID_PROFILE","别名与配置文件不一致。");return p;}
+    public Profile Read(string alias){
+        var path=ProfilePath(alias);Profile p;
+        // AtomicWrite replaces the file. Keep the opened revision readable across a rename.
+        try{
+            using(var file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete))
+            using(var reader=new StreamReader(file,Encoding.UTF8))p=Parse<Profile>(reader.ReadToEnd());
+        }catch(FileNotFoundException){throw new AccessException("PROFILE_MISSING","未配置该别名，请打开配置窗口。");}
+        catch(DirectoryNotFoundException){throw new AccessException("PROFILE_MISSING","未配置该别名，请打开配置窗口。");}
+        Validate(p,false);if(p.Alias!=alias)throw new AccessException("INVALID_PROFILE","别名与配置文件不一致。");return p;
+    }
     public string ReadSavedCredential(Profile expected,bool sudo){
         if(expected==null)throw new ArgumentNullException("expected");
         using(Lock()){
@@ -206,18 +220,36 @@ public sealed class Store {
         foreach(var target in targets)if(!used.Contains(target))Vault.DeleteOwned(target,Prefix);
         File.Delete(journal);
     }
+    Profile CheckRevision(string alias,Profile expected){
+        var current=File.Exists(ProfilePath(alias))?Read(alias):null;
+        if(expected==null?current!=null:current==null||current.Alias!=expected.Alias||current.Revision!=expected.Revision)
+            throw new AccessException("PROFILE_CHANGED","该连接已被其他窗口修改，请重新打开编辑器。");
+        return current;
+    }
     public void Save(Profile candidate,Profile expected,string login,string phrase,string sudo,bool removeSudo,Action<string> progress){
+        Validate(candidate);
+        if(String.IsNullOrEmpty(candidate.HostKeys))throw new AccessException("HOST_UNCONFIRMED","请先核对主机指纹。","host-key");
+        Profile old;Secrets secrets;
         using(Lock()){
-            Validate(candidate);PrivateDirectory(Root);PrivateDirectory(Path.Combine(Root,"profiles"));Recover();
-            Profile old=File.Exists(ProfilePath(candidate.Alias))?Read(candidate.Alias):null;
-            if((expected==null&&old!=null)||(expected!=null&&(old==null||old.Revision!=expected.Revision)))throw new AccessException("PROFILE_CHANGED","该连接已被其他窗口修改，请重新打开编辑器。");
-            if(String.IsNullOrEmpty(candidate.HostKeys))throw new AccessException("HOST_UNCONFIRMED","请先核对主机指纹。","host-key");
-            var secrets=Resolve(candidate,old,login,phrase,sudo,removeSudo);
+            PrivateDirectory(Root);PrivateDirectory(Path.Combine(Root,"profiles"));Recover();
+            old=CheckRevision(candidate.Alias,expected);
+            secrets=Resolve(candidate,old,login,phrase,sudo,removeSudo);
+        }
+        try{
+            progress("正在验证 SSH 登录…");var check=Engine.Execute(candidate,secrets,"true",false,30);if(!check.success)throw new AccessException(check.code,check.message,check.stage);
+            if(secrets.Sudo!=null){progress("SSH 已成功，正在验证 sudo…");var su=Engine.Execute(candidate,secrets,"true",true,30);if(!su.success)throw new AccessException(su.code,"SSH 已成功；"+su.message,"sudo");}
+            progress("正在提交本机配置和凭据…");
+            Commit(candidate,old,secrets);
+        }finally{secrets.Clear();}
+    }
+    void Commit(Profile candidate,Profile old,Secrets secrets){
+        using(Lock()){
+            // Another writer may have committed, deleted or recovered this alias during SSH.
+            Recover();
+            CheckRevision(candidate.Alias,old);
             var created=new List<string>();bool committed=false;
             try{
-                progress("正在验证 SSH 登录…");var check=Engine.Execute(candidate,secrets,"true",false,30);if(!check.success)throw new AccessException(check.code,check.message,check.stage);
-                if(secrets.Sudo!=null){progress("SSH 已成功，正在验证 sudo…");var su=Engine.Execute(candidate,secrets,"true",true,30);if(!su.success)throw new AccessException(su.code,"SSH 已成功；"+su.message,"sudo");}
-                progress("正在提交本机配置和凭据…");candidate.Revision=Guid.NewGuid().ToString("N");
+                candidate.Revision=Guid.NewGuid().ToString("N");
                 string baseRef=Prefix+candidate.Alias+"/"+candidate.Revision+"/";
                 candidate.LoginRef=secrets.Login==null?null:baseRef+"login";
                 candidate.PassphraseRef=secrets.Passphrase==null?null:baseRef+"passphrase";
@@ -232,19 +264,42 @@ public sealed class Store {
                 // Committed configuration remains successful if old-credential cleanup needs a later retry.
                 try{Recover();}catch(AccessException){}
             }finally{
-                secrets.Clear();if(!committed)foreach(var r in created)Vault.DeleteOwned(r,Prefix);
+                if(!committed)foreach(var r in created)Vault.DeleteOwned(r,Prefix);
             }
         }
     }
     internal void Cleanup(Profile p){foreach(var r in new[]{p.LoginRef,p.PassphraseRef,p.SudoRef})Vault.DeleteOwned(r,Prefix);}
     public void Delete(Profile expected){using(Lock()){Recover();var p=Read(expected.Alias);if(p.Revision!=expected.Revision)throw new AccessException("PROFILE_CHANGED","配置已变更，请刷新后重试。");AtomicWrite(Path.Combine(Root,"pending.json"),Json(new[]{p.LoginRef,p.PassphraseRef,p.SudoRef}.Where(v=>v!=null&&v.StartsWith(Prefix,StringComparison.Ordinal)).ToList()));File.Delete(ProfilePath(p.Alias));Recover();}}
-    public Result Run(string alias,string command,bool sudo,int timeout){using(Lock()){var p=Read(alias);Validate(p);var s=LoadSecrets(p);try{return Engine.Execute(p,s,command,sudo,timeout);}finally{s.Clear();}}}
-    public Result Named(string alias,string op,int timeout){using(Lock()){var p=Read(alias);Validate(p);string cmd;bool sudo=false;
-        if(op=="status")cmd="uname -s; id; uptime";else if(op=="sudo-check"){cmd="true";sudo=true;}else{Operation item;if(!p.Operations.TryGetValue(op,out item))throw new AccessException("OPERATION_MISSING","该命名操作不存在；已获授权的精确命令可通过 once 执行。");cmd=item.Command;sudo=item.Sudo;}
-        var s=LoadSecrets(p);try{return Engine.Execute(p,s,cmd,sudo,timeout);}finally{s.Clear();}}}
-    public void Terminal(string alias,bool sftp){Profile p;Secrets s;using(Lock()){p=Read(alias);Validate(p);s=LoadSecrets(p);}try{Engine.Interactive(p,s,sftp);}finally{s.Clear();}}
+    // Credential references are unique per revision and published only after Vault.Write.
+    // If a writer retired this revision, never replay a command on a different target.
+    Result WithConnection(string alias,Func<Profile,Secrets,Result> execute){
+        var p=Read(alias);Validate(p);
+        Secrets secrets;
+        try{secrets=LoadSecrets(p);}
+        catch(AccessException ex){
+            if(ex.Code=="CREDENTIAL_MISSING"&&Read(alias).Revision!=p.Revision)
+                throw new AccessException("PROFILE_CHANGED","读取凭据时连接配置已更新，请核对后重试。");
+            throw;
+        }
+        try{return execute(p,secrets);}finally{secrets.Clear();}
+    }
+    public Result Run(string alias,string command,bool sudo,int timeout){
+        return WithConnection(alias,(p,s)=>Engine.Execute(p,s,command,sudo,timeout));
+    }
+    public Result Named(string alias,string op,int timeout){
+        return WithConnection(alias,(p,s)=>{
+            string cmd;bool sudo=false;
+            if(op=="status")cmd="uname -s; id; uptime";
+            else if(op=="sudo-check"){cmd="true";sudo=true;}
+            else{Operation item;if(!p.Operations.TryGetValue(op,out item))throw new AccessException("OPERATION_MISSING","该命名操作不存在；已获授权的精确命令可通过 once 执行。");cmd=item.Command;sudo=item.Sudo;}
+            return Engine.Execute(p,s,cmd,sudo,timeout);
+        });
+    }
+    public void Terminal(string alias,bool sftp){
+        WithConnection(alias,(p,s)=>{Engine.Interactive(p,s,sftp);return null;});
+    }
     // Only public SSH metadata is imported. Existing global files are never modified.
-    public int ImportOpenSsh(){using(Lock()){
+    public int ImportOpenSsh(){
         string config=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".ssh","config");if(!File.Exists(config))return 0;
         var profiles=new List<Profile>();Profile current=null;
         foreach(var raw in File.ReadLines(config)){var m=Regex.Match(raw,@"^\s*(\w+)\s+(.+?)\s*$");if(!m.Success)continue;var key=m.Groups[1].Value.ToLowerInvariant();var val=m.Groups[2].Value.Trim().Trim('"');
@@ -254,14 +309,18 @@ public sealed class Store {
         int count=0;foreach(var p in profiles){try{Validate(p,false);if(File.Exists(ProfilePath(p.Alias)))continue;
             p.HostKeys=Engine.ExistingKeys(p);if(String.IsNullOrEmpty(p.HostKeys))continue;
             try{var legacy=Vault.Read("CodexSudo:"+p.Host);if(legacy!=null)p.SudoRef="CodexSudo:"+p.Host;legacy=null;}catch(AccessException){}
-            p.Revision=Guid.NewGuid().ToString("N");PrivateDirectory(Root);PrivateDirectory(Path.Combine(Root,"profiles"));AtomicWrite(ProfilePath(p.Alias),Json(p));count++;
-        }catch(AccessException){}}
+        }catch(AccessException){continue;}
+            using(Lock()){
+                if(File.Exists(ProfilePath(p.Alias)))continue;
+                p.Revision=Guid.NewGuid().ToString("N");PrivateDirectory(Root);PrivateDirectory(Path.Combine(Root,"profiles"));AtomicWrite(ProfilePath(p.Alias),Json(p));count++;
+            }
+        }
         return count;
-    }}
+    }
 }
 internal sealed class StoreLock:IDisposable{
     Mutex mutex;bool acquired;
-    internal StoreLock(string name,int timeout){mutex=new Mutex(false,name);try{try{acquired=mutex.WaitOne(timeout);}catch(AbandonedMutexException){acquired=true;}if(!acquired)throw new AccessException("BUSY","另一个连接任务正在运行，请完成后重试。","busy");}catch{mutex.Dispose();throw;}}
+    internal StoreLock(string name,int timeout){mutex=new Mutex(false,name);try{try{acquired=mutex.WaitOne(timeout);}catch(AbandonedMutexException){acquired=true;}if(!acquired)throw new AccessException("BUSY","本机配置库正忙，请稍后重试。","busy");}catch{mutex.Dispose();throw;}}
     public void Dispose(){if(acquired)mutex.ReleaseMutex();mutex.Dispose();}
 }
 internal sealed class Askpass:IDisposable {

@@ -31,6 +31,8 @@ wrong_key = paramiko.RSAKey.generate(2048)
 private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 key_public = private.public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode().split()[1]
 stop = threading.Event()
+peer_finished = threading.Event()
+peer_ready = ROOT / 'artifacts' / 'tests' / 'ssh' / 'profiles' / 'peer-ready'
 connections = []
 
 class Server(paramiko.ServerInterface):
@@ -65,6 +67,18 @@ def execute(channel, command):
         elif value == 'printf exact-one-off': channel.send(b'exact-one-off')
         elif value == 'exit 37': channel.send_exit_status(37); return
         elif value == 'sleep 5': time.sleep(5)
+        elif value == 'wait-for-peer':
+            peer_ready.touch()
+            for _ in range(750):
+                if peer_finished.wait(0.1): break
+                if not peer_ready.exists():
+                    channel.send_exit_status(1)
+                    return
+            else:
+                channel.send_exit_status(1)
+                return
+            channel.send(b'peer-finished')
+        elif value == 'release-peer': peer_finished.set()
         channel.send_exit_status(0)
     except (OSError, EOFError): pass
     except Exception as error: print('Test server error:', type(error).__name__, str(error))
@@ -96,6 +110,7 @@ def serve(listener):
         threading.Thread(target=serve_connection, args=(client,), daemon=True).start()
 
 def main():
+    peer_ready.unlink(missing_ok=True)
     runtime = ROOT / 'artifacts' / 'tests' / 'ssh'
     runtime.mkdir(parents=True, exist_ok=True)
     sid = subprocess.check_output(['whoami', '/user', '/fo', 'csv', '/nh'], text=True).strip().split(',')[-1].strip('"')
@@ -111,7 +126,7 @@ def main():
     thread.start()
     cfg = dict(Port=listener.getsockname()[1], Password=password, Passphrase=passphrase, Key=str(key), EncryptedKey=str(encrypted), WrongHostKeys='wrong-host '+wrong_key.get_name()+' '+wrong_key.get_base64(), Root=str(runtime/'profiles'))
     try:
-        result = subprocess.run([str(BIN/'ServerManager.Tests.exe')], input=json.dumps(cfg), text=True, encoding='utf-8', stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+        result = subprocess.run([str(BIN/'ServerManager.Tests.exe')], input=json.dumps(cfg), text=True, encoding='utf-8', stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=420)
         report = (result.stdout + result.stderr).replace(password, '[SYNTHETIC REDACTED]').replace(passphrase, '[SYNTHETIC REDACTED]')
         print(report)
         (ROOT/'artifacts/tests/ssh-results.txt').write_text(report, encoding='utf-8')

@@ -39,15 +39,15 @@ internal static class Ui {
     }
     internal static void Notice(Window owner,string title,string message){Result(owner,ServerManager.Result.Error("local",title,message));}
     internal static void Error(Window owner,Exception ex){var ae=ex as AccessException;Notice(owner,ae==null?"本机错误":ae.Code,ae==null?"操作未完成，请检查本机文件权限或重试。":ae.Message);}
-    internal static void Result(Window owner,Result r){var w=new Window{Owner=owner,ShowInTaskbar=false};Window(w,r.success?"验证完成":"连接诊断",740,500);w.WindowStartupLocation=WindowStartupLocation.CenterOwner;var root=new DockPanel{Margin=new Thickness(28)};
+    internal static void Result(Window owner,Result r,string context=null){var w=new Window{Owner=owner,ShowInTaskbar=false};Window(w,(context==null?"":context+" · ")+(r.success?"验证完成":"连接诊断"),740,500);w.WindowStartupLocation=WindowStartupLocation.CenterOwner;var root=new DockPanel{Margin=new Thickness(28)};
         var bottom=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right,Margin=new Thickness(0,20,0,0)};bottom.Children.Add(Button("完成",(s,e)=>w.Close(),true));DockPanel.SetDock(bottom,Dock.Bottom);root.Children.Add(bottom);
         var header=new StackPanel{Margin=new Thickness(0,0,0,22)};var badge=Text(r.success?"●  CONNECTION VERIFIED":"●  CONNECTION REPORT",11);badge.Foreground=r.success?ColorBrush("#63E2BD"):ColorBrush("#FFBC85");badge.FontFamily=new FontFamily("Consolas");header.Children.Add(badge);var title=Text(r.message,22);title.FontWeight=FontWeights.SemiBold;title.Margin=new Thickness(0,12,0,12);header.Children.Add(title);var detail=Text("阶段  "+r.stage+"     /     "+r.code+(r.remoteExitCode.HasValue?"     /     EXIT "+r.remoteExitCode:""),12);detail.Foreground=Muted;detail.FontFamily=new FontFamily("Consolas");header.Children.Add(detail);DockPanel.SetDock(header,Dock.Top);root.Children.Add(header);
-        root.Children.Add(new TextBox{Text=String.IsNullOrEmpty(r.stdout)?"没有附加输出。":r.stdout,IsReadOnly=true,TextWrapping=TextWrapping.Wrap,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,FontFamily=new FontFamily("Consolas"),FontSize=13,Padding=new Thickness(18),VerticalContentAlignment=VerticalAlignment.Top});w.Content=root;w.ShowDialog();}
+        root.Children.Add(new TextBox{Text=String.IsNullOrEmpty(r.stdout)?"没有附加输出。":r.stdout,IsReadOnly=true,TextWrapping=TextWrapping.Wrap,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,FontFamily=new FontFamily("Consolas"),FontSize=13,Padding=new Thickness(18),VerticalContentAlignment=VerticalAlignment.Top});w.Content=root;if(context==null)w.ShowDialog();else w.Show();}
 }
 public sealed class MainWindow:Window {
     readonly Store store;readonly ListView list=new ListView();readonly TextBox search=new TextBox();readonly ComboBox groups=new ComboBox();readonly TextBlock status=Ui.Text("");readonly Forms.NotifyIcon tray;
     readonly TextBlock connectionCount=Ui.Text("00",30);
-    Editor editor;bool exit,busy;List<Profile> profiles=new List<Profile>();
+    Editor editor;bool exit;int activeChecks;List<Profile> profiles=new List<Profile>();
     public MainWindow():this(new Store()){}
     public MainWindow(Store store){
         if(store==null)throw new ArgumentNullException("store");this.store=store;
@@ -65,23 +65,35 @@ public sealed class MainWindow:Window {
         Closing+=(s,e)=>{if(!exit){e.Cancel=true;Hide();}};Closed+=(s,e)=>tray.Dispose();Loaded+=(s,e)=>Refresh();
     }
     void AddMetric(Grid grid,int column,string label,TextBlock value,string note){var content=new StackPanel();content.Children.Add(new TextBlock{Text=label,Foreground=Ui.Muted,FontSize=12});value.Margin=new Thickness(0,9,0,7);content.Children.Add(value);content.Children.Add(new TextBlock{Text=note,Foreground=Ui.ColorBrush("#557A99"),FontSize=11,FontFamily=new FontFamily("Microsoft YaHei UI")});var card=Ui.Card(content);card.Margin=new Thickness(column==0?0:8,0,column==2?0:8,0);Grid.SetColumn(card,column);grid.Children.Add(card);}
-    internal void Wake(){if(!IsVisible)Show();if(WindowState==WindowState.Minimized)WindowState=WindowState.Normal;if(editor==null&&!busy){var selected=list.SelectedItem as Profile;Refresh(selected==null?null:selected.Alias);}Activate();FocusTop();}
+    internal void Wake(){if(!IsVisible)Show();if(WindowState==WindowState.Minimized)WindowState=WindowState.Normal;if(editor==null){var selected=list.SelectedItem as Profile;Refresh(selected==null?null:selected.Alias);}Activate();FocusTop();}
     void FocusTop(){var child=OwnedWindows.Cast<Window>().LastOrDefault(w=>w.IsVisible);if(child!=null){child.Activate();var top=child.OwnedWindows.Cast<Window>().LastOrDefault(w=>w.IsVisible);if(top!=null)top.Activate();}}
     internal void ActivateRequest(string command){if(command=="quit"){Quit();return;}Wake();if(command.StartsWith("edit:")){var alias=command.Substring(5);OpenEditor(alias.Length==0?null:alias);}}
-    internal bool CanExit {get{return editor==null&&!busy;}}
+    internal bool CanExit {get{return editor==null&&activeChecks==0;}}
     internal void Quit(){if(!CanExit){Wake();FocusTop();Ui.Notice(editor??(Window)this,"当前操作尚未完成","请先完成或取消当前编辑 / 验证，再退出工具。");return;}exit=true;Close();}
     void WithSelected(Action<Profile> a){if(editor!=null){FocusTop();return;}var p=list.SelectedItem as Profile;if(p!=null)a(p);else status.Text="请先选择一台服务器。";}
-    internal void OpenEditor(string alias){if(editor!=null||busy){FocusTop();return;}try{Profile p=alias==null?null:store.Read(alias);editor=new Editor(store,p){Owner=this,ShowInTaskbar=false};editor.ShowDialog();if(editor.SavedAlias!=null){search.Clear();Refresh(editor.SavedAlias,true);}}catch(Exception ex){Ui.Error(this,ex);}finally{editor=null;}}
+    internal void OpenEditor(string alias){if(editor!=null){FocusTop();return;}try{Profile p=alias==null?null:store.Read(alias);editor=new Editor(store,p){Owner=this,ShowInTaskbar=false};editor.ShowDialog();if(editor.SavedAlias!=null){search.Clear();Refresh(editor.SavedAlias,true);}}catch(Exception ex){Ui.Error(this,ex);}finally{editor=null;}}
     void Refresh(string selected=null,bool clearGroup=false){try{profiles=store.List();connectionCount.Text=profiles.Count.ToString("D2");string previous=groups.SelectedItem as string;groups.ItemsSource=new[]{"全部分组"}.Concat(profiles.Select(p=>p.GroupLabel).Distinct()).ToList();groups.SelectedItem=!clearGroup&&previous!=null&&groups.Items.Contains(previous)?previous:"全部分组";Filter();if(selected!=null)list.SelectedItem=profiles.FirstOrDefault(p=>p.Alias==selected);RebuildTray();status.Text="共 "+profiles.Count+" 台服务器  ·  选择连接以打开终端或执行测试";}catch(Exception ex){Ui.Error(this,ex);}}
     void Filter(){var q=search.Text.Trim();var group=groups.SelectedItem as string;list.ItemsSource=profiles.Where(p=>(group==null||group=="全部分组"||p.GroupLabel==group)&&(q.Length==0||(p.Alias+" "+p.Host+" "+p.User).IndexOf(q,StringComparison.OrdinalIgnoreCase)>=0)).ToList();}
     void CopySudoFromList(object sender,RoutedEventArgs e){var button=e.OriginalSource as Button;var profile=button==null?null:button.DataContext as Profile;if(profile==null)return;e.Handled=true;try{var secret=store.ReadSavedCredential(profile,true);if(String.IsNullOrEmpty(secret)){status.Text="“"+profile.Alias+"”没有已保存的 sudo 密码。";return;}Clipboard.SetText(secret);secret=null;status.Text="已复制“"+profile.Alias+"”的 sudo 密码。";}catch(AccessException ex){status.Text="无法复制“"+profile.Alias+"”的 sudo 密码："+ex.Message;}catch{status.Text="复制“"+profile.Alias+"”的 sudo 密码失败。";}}
     void RebuildTray(){var menu=new Forms.ContextMenuStrip();menu.Items.Add("打开服务器管理",null,(s,e)=>Dispatcher.Invoke((Action)Wake));menu.Items.Add("新增服务器",null,(s,e)=>Dispatcher.Invoke((Action)(()=>{Wake();OpenEditor(null);})));
         foreach(var group in profiles.GroupBy(p=>p.GroupLabel)){var g=new Forms.ToolStripMenuItem(group.Key);foreach(var p in group){var item=new Forms.ToolStripMenuItem(p.Alias+" · "+p.Endpoint);item.DropDownItems.Add("打开 SSH 终端",null,(s,e)=>Dispatcher.Invoke((Action)(()=>TrayTerminal(p,false))));item.DropDownItems.Add("打开 SFTP 终端",null,(s,e)=>Dispatcher.Invoke((Action)(()=>TrayTerminal(p,true))));item.DropDownItems.Add("编辑连接",null,(s,e)=>Dispatcher.Invoke((Action)(()=>{Wake();OpenEditor(p.Alias);})));g.DropDownItems.Add(item);}menu.Items.Add(g);}
         menu.Items.Add(new Forms.ToolStripSeparator());menu.Items.Add("退出工具",null,(s,e)=>Dispatcher.Invoke((Action)Quit));var old=tray.ContextMenuStrip;tray.ContextMenuStrip=menu;if(old!=null)old.Dispose();}
-    void TrayTerminal(Profile p,bool sftp){if(editor!=null||busy){Wake();FocusTop();return;}LaunchTerminal(p,sftp);}
+    void TrayTerminal(Profile p,bool sftp){LaunchTerminal(p,sftp);}
     void Terminal(bool sftp){WithSelected(p=>LaunchTerminal(p,sftp));}
     void LaunchTerminal(Profile p,bool sftp){try{Process.Start(new ProcessStartInfo(Path.Combine(Engine.Bin,"server-access.exe"),Engine.Args(new[]{sftp?"sftp":"ssh",p.Alias})){UseShellExecute=true});}catch(Exception ex){Ui.Error(this,ex);}}
-    async Task Check(bool sudo){var p=list.SelectedItem as Profile;if(p==null||busy||editor!=null)return;busy=true;status.Text="正在测试 "+p.Alias+"…";try{var r=await Task.Run(()=>store.Named(p.Alias,sudo?"sudo-check":"status",30));Ui.Result(this,r);status.Text=r.message;}catch(Exception ex){Ui.Error(this,ex);}finally{busy=false;}}
+    async Task Check(bool sudo){
+        var p=list.SelectedItem as Profile;if(p==null||editor!=null)return;
+        var label=p.Alias+(sudo?" · sudo":" · SSH");
+        activeChecks++;
+        status.Text="正在测试 "+label+"（进行中 "+activeChecks+"）";
+        Result result;
+        try{result=await Task.Run(()=>store.Named(p.Alias,sudo?"sudo-check":"status",30));}
+        catch(AccessException ex){result=Result.Error(ex.Stage,ex.Code,ex.Message);}
+        catch(Exception){result=Result.Error("local","LOCAL_ERROR","操作未完成，请检查本机文件权限或重试。");}
+        finally{activeChecks--;}
+        status.Text=label+" · "+result.message+(activeChecks>0?"（进行中 "+activeChecks+"）":"");
+        Ui.Result(this,result,label);
+    }
     void Remove(){WithSelected(p=>{if(!Ui.Confirm(this,"删除本机连接","删除“"+p.Alias+"”及本工具为它保存的凭据？\n\n已有 OpenSSH 配置和外部凭据条目会保留。远端不受影响。","确认删除"))return;try{store.Delete(p);Refresh();}catch(Exception ex){Ui.Error(this,ex);}});}
     void Import(){try{int n=store.ImportOpenSsh();Refresh();status.Text="已导入 "+n+" 个已有 SSH 别名。仅导入具有已知主机密钥的明确别名；现有配置未覆盖。";}catch(Exception ex){Ui.Error(this,ex);}}
 }

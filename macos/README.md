@@ -42,7 +42,7 @@ python3 "$HELPER" run demo status --timeout 45
 python3 "$HELPER" once demo --command 'find /srv -mindepth 1 -maxdepth 1 -type d -print' --timeout 45
 ```
 
-`demo` 是示例别名，需先在应用中创建自己的配置。`once` 临时登记命令，正常返回或可处理异常时恢复操作配置；`--sudo` 明确使用保存的 sudo 凭据。它不是系统级命令白名单。不要直接调用内部凭据或认证子命令。
+`demo` 是示例别名，需先在应用中创建自己的配置。`run` 和 `once` 支持多个调用方并行执行，包括同一别名。`once` 只在内存中传递命令，不改写配置。保存或删除会等待同一别名的命令结束，其他别名可继续使用。`--sudo` 明确使用保存的 sudo 凭据。它不是系统级命令白名单。不要直接调用内部凭据或认证子命令。
 
 ## 打包
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """macOS Keychain-backed SSH operations. Passwords never belong in argv."""
 import argparse
+from contextlib import contextmanager, nullcontext
 import ctypes as C
 import fcntl
 import json
@@ -12,7 +13,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import uuid
 
 ROOT = Path.home() / '.config' / 'server-manager'
 KINDS = ('login', 'passphrase', 'sudo')
@@ -161,11 +161,29 @@ def redact(data, secrets):
     return data
 
 
+@contextmanager
+def profile_lock(alias, *, writing=False):
+    # Keep the inode outside the directory replaced on save. Concurrent readers
+    # share it because SSH and askpass reopen files during authentication.
+    alias = name(alias)
+    ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(ROOT / f'.{alias.lower()}.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'r+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX if writing else fcntl.LOCK_SH)
+        yield
+
+
 def run(alias, op, timeout, diagnostic=False):
-    path, profile = load(alias)
-    if op not in profile['operations']:
-        raise ValueError('未配置该操作；请先按用户授权配置该命名操作。')
-    action = profile['operations'][op]
+    # The bridge holds the lock in the parent during validation, including
+    # the exclusive lock when verifying a pending save.
+    with nullcontext() if diagnostic else profile_lock(alias):
+        path, profile = load(alias)
+        if op not in profile['operations']:
+            raise ValueError('未配置该操作；请先按用户授权配置该命名操作。')
+        return _execute(alias, path, profile, profile['operations'][op], timeout, diagnostic)
+
+
+def _execute(alias, path, profile, action, timeout, diagnostic=False):
     # Fetch only this profile's configured credentials, allowing output redaction too.
     store = Keychain() if profile['credentials'] else None
     secrets = {kind: store.get(alias, kind, profile['account']) for kind in profile['credentials']}
@@ -208,17 +226,9 @@ def run_once(alias, command, sudo=False, timeout=600):
     name(alias)
     if not command.strip() or '\x00' in command or timeout<=0:
         raise ValueError('命令不能为空或包含 NUL，超时必须大于零。')
-    ROOT.mkdir(parents=True,exist_ok=True,mode=0o700)
-    with (ROOT/'.manager.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
-        path,profile=load(alias);file=path/'profile.json';original=file.read_text()
-        operation='once-'+uuid.uuid4().hex
-        profile['operations'][operation]={'command':command,'sudo':sudo}
-        try:
-            private_write(file,json.dumps(profile,ensure_ascii=False,indent=2)+'\n')
-            return run(alias,operation,timeout)
-        finally:
-            private_write(file,original)
+    with profile_lock(alias):
+        path, profile = load(alias)
+        return _execute(alias, path, profile, {'command': command, 'sudo': sudo}, timeout)
 
 
 def main():
