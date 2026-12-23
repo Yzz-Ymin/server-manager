@@ -31,6 +31,7 @@ internal static class UiTests {
         for(int i=1;i<=3;i++){var p=new Profile{Alias="saved-"+i,Host="127.0.0.1",User="tester",Auth="password",Group="Synthetic"};Store.AtomicWrite(persisted.ProfilePath(p.Alias),Store.Json(p));}
         var main=new MainWindow(persisted);main.Show();Flush();
         Check(Field<ListView>(main,"list").Items.Count==3&&Field<TextBlock>(main,"connectionCount").Text=="03","startup displays persisted connections after window load");
+        var workArea=SystemParameters.WorkArea;Check(main.Width<=workArea.Width&&main.Height<=workArea.Height&&main.MinWidth<=main.Width&&main.MinHeight<=main.Height,"main window fits the available display work area");var compact=MainWindow.FitWorkArea(new Size(800,600));Check(compact.Width<=800&&compact.Height<=600&&compact.Width>=600&&compact.Height>=500,"main window compacts to a low-resolution work area");
         main.Close();Check(!main.IsVisible,"closing the main window hides it to the tray");
         var added=new Profile{Alias="saved-4",Host="127.0.0.1",User="tester",Auth="password"};Store.AtomicWrite(persisted.ProfilePath(added.Alias),Store.Json(added));
         typeof(MainWindow).GetMethod("Wake",BindingFlags.Instance|BindingFlags.NonPublic).Invoke(main,null);Flush();

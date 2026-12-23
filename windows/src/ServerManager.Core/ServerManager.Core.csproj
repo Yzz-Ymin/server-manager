@@ -8,6 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Core.cs" />
+    <Compile Include="PortForward.cs" />
     <Compile Include="AssemblyInfo.cs" />
     <Reference Include="System.Web.Extensions" />
     <Reference Include="System.Security" />

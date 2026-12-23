@@ -34,12 +34,19 @@ stop = threading.Event()
 peer_finished = threading.Event()
 peer_ready = ROOT / 'artifacts' / 'tests' / 'ssh' / 'profiles' / 'peer-ready'
 connections = []
+target_port = 0
+forward_transports = []
 
 class Server(paramiko.ServerInterface):
+    def __init__(self): self.destinations = {}
     def get_allowed_auths(self, username): return 'publickey,password'
     def check_auth_password(self, username, value): return paramiko.AUTH_SUCCESSFUL if username == 'tester' and secrets.compare_digest(value, password) else paramiko.AUTH_FAILED
     def check_auth_publickey(self, username, key): return paramiko.AUTH_SUCCESSFUL if username == 'tester' and key.get_base64() == key_public else paramiko.AUTH_FAILED
     def check_channel_request(self, kind, channelid): return paramiko.OPEN_SUCCEEDED if kind == 'session' else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+    def check_channel_direct_tcpip_request(self, channelid, origin, destination):
+        if destination != ('127.0.0.1', target_port): return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+        self.destinations[channelid] = destination
+        return paramiko.OPEN_SUCCEEDED
     def check_channel_exec_request(self, channel, command):
         threading.Thread(target=execute, args=(channel, command.decode()), daemon=True).start()
         return True
@@ -79,6 +86,11 @@ def execute(channel, command):
                 return
             channel.send(b'peer-finished')
         elif value == 'release-peer': peer_finished.set()
+        elif value == 'drop-forward':
+            for transport in list(forward_transports):
+                if transport.is_active():
+                    transport.close()
+                    break
         channel.send_exit_status(0)
     except (OSError, EOFError): pass
     except Exception as error: print('Test server error:', type(error).__name__, str(error))
@@ -92,14 +104,52 @@ def serve_connection(client):
     try:
         transport.add_server_key(host_key)
         transport.set_subsystem_handler('sftp', paramiko.SFTPServer, SftpServer)
-        transport.start_server(server=Server())
+        server = Server()
+        transport.start_server(server=server)
         channels = []
         while transport.is_active() and not stop.is_set():
             channel = transport.accept(0.2)
-            if channel is not None: channels.append(channel)
+            if channel is not None:
+                channels.append(channel)
+                if channel.get_id() in server.destinations:
+                    forward_transports.append(transport)
+                    threading.Thread(target=relay, args=(channel, server.destinations.get(channel.get_id())), daemon=True).start()
             channels = [channel for channel in channels if not channel.closed]
     except (paramiko.SSHException, EOFError, OSError): pass
     finally: transport.close()
+
+def relay(channel, destination):
+    remote = None
+    try:
+        if destination is None: return
+        remote = socket.create_connection(destination, timeout=5)
+        def copy(source, target):
+            try:
+                while True:
+                    data = source.recv(65536)
+                    if not data: break
+                    target.sendall(data)
+            except (OSError, EOFError): pass
+            try: target.shutdown(socket.SHUT_WR)
+            except OSError: pass
+        threading.Thread(target=copy, args=(remote, channel), daemon=True).start()
+        copy(channel, remote)
+    except (OSError, EOFError): pass
+    finally:
+        if remote: remote.close()
+        channel.close()
+
+def target(listener):
+    listener.settimeout(0.3)
+    while not stop.is_set():
+        try: client, _ = listener.accept()
+        except socket.timeout: continue
+        except OSError: return
+        def respond(conn):
+            try: conn.sendall(b'echo:' + conn.recv(4096))
+            except OSError: pass
+            finally: conn.close()
+        threading.Thread(target=respond, args=(client,), daemon=True).start()
 
 def serve(listener):
     listener.settimeout(0.3)
@@ -110,6 +160,7 @@ def serve(listener):
         threading.Thread(target=serve_connection, args=(client,), daemon=True).start()
 
 def main():
+    global target_port
     peer_ready.unlink(missing_ok=True)
     runtime = ROOT / 'artifacts' / 'tests' / 'ssh'
     runtime.mkdir(parents=True, exist_ok=True)
@@ -122,9 +173,14 @@ def main():
     listener = socket.socket()
     listener.bind(('127.0.0.1', 0))
     listener.listen()
+    target_listener = socket.socket()
+    target_listener.bind(('127.0.0.1', 0))
+    target_listener.listen()
+    target_port = target_listener.getsockname()[1]
+    threading.Thread(target=target, args=(target_listener,), daemon=True).start()
     thread = threading.Thread(target=serve, args=(listener,), daemon=True)
     thread.start()
-    cfg = dict(Port=listener.getsockname()[1], Password=password, Passphrase=passphrase, Key=str(key), EncryptedKey=str(encrypted), WrongHostKeys='wrong-host '+wrong_key.get_name()+' '+wrong_key.get_base64(), Root=str(runtime/'profiles'))
+    cfg = dict(Port=listener.getsockname()[1], TargetPort=target_port, Password=password, Passphrase=passphrase, Key=str(key), EncryptedKey=str(encrypted), WrongHostKeys='wrong-host '+wrong_key.get_name()+' '+wrong_key.get_base64(), Root=str(runtime/'profiles'))
     try:
         result = subprocess.run([str(BIN/'ServerManager.Tests.exe')], input=json.dumps(cfg), text=True, encoding='utf-8', stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=420)
         report = (result.stdout + result.stderr).replace(password, '[SYNTHETIC REDACTED]').replace(passphrase, '[SYNTHETIC REDACTED]')
@@ -134,6 +190,7 @@ def main():
     finally:
         stop.set()
         listener.close()
+        target_listener.close()
         for connection in connections: connection.close()
         key.unlink(missing_ok=True)
         encrypted.unlink(missing_ok=True)

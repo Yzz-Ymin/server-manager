@@ -12,6 +12,16 @@ description: 当用户要求通过 SSH 或已保存别名访问 Linux 服务器�
 & '<skill>/scripts/invoke.ps1' configure --alias '<alias>'
 ```
 
+端口映射只能基于已保存并已核对主机指纹的连接。通过绑定执行助手调用：
+
+```powershell
+& '<skill>/scripts/invoke.ps1' forward list
+& '<skill>/scripts/invoke.ps1' forward start '<alias>' <local-port> <server-port>
+& '<skill>/scripts/invoke.ps1' forward stop '<mapping-id>'
+```
+
+默认只监听 `127.0.0.1`，服务器目标为服务器本机的 `127.0.0.1:<server-port>`。启动后等待 CLI 返回；同一映射不要重复提交。退出桌面工具会停止所有映射。不得通过 GUI 轮询状态。
+
 连接已配置就直接复用。服务器查询与执行必须走 CLI。严禁使用鼠标、截图、Computer Use 或浏览器反复打开、点击、刷新服务器管理器窗口或服务器管理网页来查状态、测试连接、读取输出或轮询命令。CLI 调用发起后等待它本身返回，不能用 GUI 重复触发或观察进度。同一任务不得因等待而重复提交。仅当用户明确要求新增或编辑本机连接配置时，才打开一次 configure 窗口，由用户在安全窗口输入秘密并核对指纹。缺少配置时打开原生窗口，由用户自行填写秘密并独立核对指纹。不读取密码、凭据值、私钥内容，不观察或截图已填写的安全窗口，不调用内部凭据接口。只有助手核心读取和使用凭据。
 
 匹配的命名操作用 `run`；`status` 是普通账号执行 `uname -s; id; uptime`，`sudo-check` 仅执行 sudo true，须有相应任务授权。没有匹配操作但精确命令已获当前任务授权时，通过 stdin JSON 使用 `once`：

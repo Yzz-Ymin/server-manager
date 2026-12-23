@@ -59,6 +59,8 @@ EXE 与校验清单位于 `artifacts/packages`。构建会下载固定版本的�
 
 多个终端、脚本或助手可同时对同一个或不同的别名执行 run、once、SSH 和 SFTP。各次调用独立使用凭据、SSH 进程和超时。修改配置只影响后续连接，已启动的命令不会被自动重试。保存时若另一方已修改同一条记录，请刷新后重新编辑。
 
+端口映射可在主窗口选择“端口映射”，指定已保存连接、本地端口和服务器端口。隧道通过已确认主机指纹的 SSH 连接访问服务器上的 `127.0.0.1:<服务器端口>`，本机仅监听 `127.0.0.1:<本地端口>`。每条映射独立运行；SSH 断开时自动清理。退出托盘中的服务器管理工具会停止本机所有映射。
+
 命令行在构建输出或安装目录运行：
 
 ```powershell
@@ -67,7 +69,12 @@ EXE 与校验清单位于 `artifacts/packages`。构建会下载固定版本的�
 .\server-access.exe run <alias> status --timeout 30
 .\server-access.exe ssh <alias>
 .\server-access.exe sftp <alias>
+.\server-access.exe forward list
+.\server-access.exe forward start <alias> <local-port> <server-port>
+.\server-access.exe forward stop <mapping-id>
 ```
+
+`forward start` 输出映射 ID；用该 ID 执行 `forward stop`。重复启动相同映射会复用现有隧道。不同映射需要使用不同的本地端口。
 
 一次性命令通过 `once <alias> --request-stdin` 接收含 `command`、`sudo`、`timeout` 的 JSON。默认普通账号执行；输出是结构化结果，远端内容封装在 `stdout`。超时停止本地连接，但远端命令可能继续运行，不应盲目重试写入操作。
 

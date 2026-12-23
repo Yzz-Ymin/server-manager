@@ -6,7 +6,7 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 namespace ServerManager {
-internal sealed class TestConfig {public int Port {get;set;}public string Password {get;set;}public string Passphrase {get;set;}public string Key {get;set;}public string EncryptedKey {get;set;}public string WrongHostKeys {get;set;}public string Root {get;set;}}
+internal sealed class TestConfig {public int Port {get;set;}public int TargetPort {get;set;}public string Password {get;set;}public string Passphrase {get;set;}public string Key {get;set;}public string EncryptedKey {get;set;}public string WrongHostKeys {get;set;}public string Root {get;set;}}
 internal static class Tests {
     static int checks;static void Check(bool yes,string label){if(!yes)throw new Exception(label);checks++;Console.WriteLine("PASS "+label);}
     static void Fails(Action action,string code,string label){try{action();throw new Exception("Expected "+code);}catch(AccessException ex){Check(ex.Code==code,label+" ["+ex.Code+"]");}}
@@ -44,6 +44,7 @@ internal static class Tests {
             var classification=Engine.Classify("Load key: invalid format\nPermission denied (publickey).",k,new Secrets(),false,255);Check(classification.code=="KEY_FORMAT","specific key error wins over final generic denial");
             var missing=Store.Parse<Profile>(Store.Json(encrypted));missing.Alias="missing-phrase";missing.HostKeys=encrypted.HostKeys.Replace(encrypted.Alias,missing.Alias);Fails(()=>store.Save(missing,null,null,null,null,false,s=>{}),"PASSPHRASE_MISSING","missing private-key passphrase distinct");
             SftpTest(p,cfg);
+            PortForwardTest(store,p.Alias,cfg.TargetPort);
             ParallelCalls(store,p.Alias,k.Alias);
             var originalKey=store.Read(k.Alias);
             var staleKey=Store.Parse<Profile>(Store.Json(originalKey));
@@ -62,7 +63,23 @@ internal static class Tests {
             foreach(var item in store.List())store.Delete(item);Check(store.List().Count==0,"delete only isolated profiles and owned credentials");
             Console.WriteLine("PASSED "+checks+" checks");return 0;
         }catch(AccessException ex){Console.WriteLine("FAIL "+ex.Code+" "+ex.Message+"\n"+ex.StackTrace);return 1;}catch(Exception ex){Console.WriteLine("FAIL "+ex.Message+"\n"+ex.StackTrace);return 1;}
-        finally{try{foreach(var item in store.List())store.Delete(item);store.Recover();}catch{}}
+        finally{try{Forwarding.StopAll(store);foreach(var item in store.List())store.Delete(item);store.Recover();}catch{}}
+    }
+    static int FreePort(){var listener=new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback,0);listener.Start();int port=((System.Net.IPEndPoint)listener.LocalEndpoint).Port;listener.Stop();return port;}
+    static string ForwardRequest(int port,string value){using(var client=new System.Net.Sockets.TcpClient()){client.ReceiveTimeout=5000;client.SendTimeout=5000;client.Connect("127.0.0.1",port);var stream=client.GetStream();var bytes=Encoding.UTF8.GetBytes(value);stream.Write(bytes,0,bytes.Length);stream.Flush();var result=new byte[256];int n=stream.Read(result,0,result.Length);return Encoding.UTF8.GetString(result,0,n);}}
+    static void PortForwardTest(Store store,string alias,int targetPort){
+        int occupied=FreePort();var listener=new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback,occupied);listener.Start();try{Fails(()=>Forwarding.Start(store,alias,occupied,targetPort),"LOCAL_PORT_IN_USE","mapping reports occupied local ports");}finally{listener.Stop();}
+        int firstPort=FreePort(),secondPort=FreePort();var first=Forwarding.Start(store,alias,firstPort,targetPort);
+        Check(first.localAddress=="127.0.0.1"&&first.localPort==firstPort&&first.remotePort==targetPort,"SSH mapping binds only to loopback");
+        var repeated=Forwarding.Start(store,alias,firstPort,targetPort);Check(repeated.id==first.id,"repeated identical mapping start is idempotent");
+        var second=Forwarding.Start(store,alias,secondPort,targetPort);Check(second.id!=first.id&&Forwarding.List(store).Count==2,"independent mappings run concurrently");
+        Check(ForwardRequest(firstPort,"first")=="echo:first"&&ForwardRequest(secondPort,"second")=="echo:second","mapped TCP data reaches the remote loopback service");
+        Check(Forwarding.Stop(store,first.id)&&Forwarding.List(store).Count==1,"stopping one mapping preserves the other");
+        var replacement=Forwarding.Start(store,alias,firstPort,targetPort);Check(replacement.localPort==firstPort,"stopping a mapping releases its local port");
+        var dropped=store.Run(alias,"drop-forward",false,15);Check(dropped.success&&System.Threading.SpinWait.SpinUntil(()=>Forwarding.List(store).Count==1,10000),"unexpected SSH disconnect cleans only its mapping record");
+        var remaining=Forwarding.List(store).Single();Check(Forwarding.Stop(store,remaining.id)&&Forwarding.List(store).Count==0,"remaining mapping stops independently after a peer disconnect");
+        Check(!Forwarding.Stop(store,second.id)&&!Forwarding.Stop(store,replacement.id),"stopping disconnected mappings is safe and idempotent");
+        Fails(()=>Forwarding.Start(store,alias,0,targetPort),"INVALID_PORT","mapping rejects invalid local ports");
     }
     static void ParallelCalls(Store store,string alias,string other){
         var marker=Path.Combine(store.Root,"peer-ready");
